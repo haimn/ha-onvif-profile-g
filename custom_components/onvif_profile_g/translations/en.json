@@ -1,0 +1,26 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to ONVIF Profile G Device",
+        "description": "Enter the connection details for your ONVIF Profile G compatible NVR or camera.",
+        "data": {
+          "name": "Device Name",
+          "host": "Host / IP Address",
+          "port": "ONVIF HTTP Port",
+          "username": "ONVIF Username",
+          "password": "ONVIF Password"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to the ONVIF device.",
+      "invalid_auth": "Invalid ONVIF credentials (stopped immediately to avoid device lockout).",
+      "profile_g_not_supported": "Device does not advertise ONVIF Profile G Search and Replay services.",
+      "unknown": "Unexpected error."
+    },
+    "abort": {
+      "already_configured": "This ONVIF Profile G device is already configured."
+    }
+  }
+}

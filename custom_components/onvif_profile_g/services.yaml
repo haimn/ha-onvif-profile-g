@@ -1,0 +1,54 @@
+get_replay_uri:
+  name: Get Replay URI
+  description: Retrieve the ONVIF Profile G RTSP replay URI for a recording token.
+  fields:
+    entry_id:
+      name: Config Entry ID
+      description: Optional config entry ID if multiple NVRs are configured.
+      selector:
+        text:
+    recording_token:
+      name: Recording Token
+      description: The ONVIF RecordingToken (e.g. Record_1_0).
+      required: true
+      selector:
+        text:
+    stream_type:
+      name: Stream Type
+      description: ONVIF stream setup type (default RTP-Unicast).
+      default: RTP-Unicast
+      selector:
+        select:
+          options:
+            - RTP-Unicast
+            - RTP-Multicast
+    protocol:
+      name: Transport Protocol
+      description: Transport protocol (default RTSP).
+      default: RTSP
+      selector:
+        select:
+          options:
+            - RTSP
+            - HTTP
+            - TCP
+            - UDP
+
+find_recordings:
+  name: Find Recordings
+  description: Run ONVIF Profile G FindRecordings and GetRecordingSearchResults.
+  fields:
+    entry_id:
+      name: Config Entry ID
+      description: Optional config entry ID if multiple NVRs are configured.
+      selector:
+        text:
+    max_matches:
+      name: Max Matches
+      description: Maximum number of recording results to return.
+      default: 50
+      selector:
+        number:
+          min: 1
+          max: 500
+          mode: box
