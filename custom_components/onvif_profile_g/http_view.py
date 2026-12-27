@@ -49,6 +49,7 @@ class OnvifReplayStreamView(HomeAssistantView):
 
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
+        self._replay_uri_cache: dict[tuple[str, str], str] = {}
 
     async def get(
         self,
@@ -72,11 +73,17 @@ class OnvifReplayStreamView(HomeAssistantView):
         except ValueError:
             dur_sec = 60
 
-        try:
-            uri = await coordinator.client.get_replay_uri(recording_token)
-        except OnvifError as err:
-            _LOGGER.error("Failed to get replay URI for %s: %s", recording_token, err)
-            return web.Response(status=502, text=f"ONVIF error: {err}")
+        cache_key = (entry_id, recording_token)
+        uri = self._replay_uri_cache.get(cache_key)
+        if not uri:
+            try:
+                uri = await coordinator.client.get_replay_uri(recording_token)
+                self._replay_uri_cache[cache_key] = uri
+            except OnvifError as err:
+                _LOGGER.error(
+                    "Failed to get replay URI for %s: %s", recording_token, err
+                )
+                return web.Response(status=502, text=f"ONVIF error: {err}")
 
         uri = _apply_replay_timestamp(uri, target_date, target_time, dur_sec)
         auth_uri = _inject_rtsp_credentials(
@@ -89,7 +96,13 @@ class OnvifReplayStreamView(HomeAssistantView):
             "-loglevel",
             "error",
             "-fflags",
-            "+genpts",
+            "+genpts+nobuffer+discardcorrupt",
+            "-flags",
+            "low_delay",
+            "-analyzeduration",
+            "500000",
+            "-probesize",
+            "500000",
             "-rtsp_transport",
             "tcp",
             "-i",
@@ -102,11 +115,17 @@ class OnvifReplayStreamView(HomeAssistantView):
             "ultrafast",
             "-tune",
             "zerolatency",
+            "-crf",
+            "28",
+            "-g",
+            "30",
             "-pix_fmt",
             "yuv420p",
             "-an",
             "-movflags",
             "frag_keyframe+empty_moov+default_base_moof",
+            "-flush_packets",
+            "1",
             "-f",
             "mp4",
             "pipe:1",
@@ -130,7 +149,7 @@ class OnvifReplayStreamView(HomeAssistantView):
         try:
             assert proc.stdout is not None
             while True:
-                chunk = await proc.stdout.read(65536)
+                chunk = await proc.stdout.read(16384)
                 if not chunk:
                     break
                 await response.write(chunk)
