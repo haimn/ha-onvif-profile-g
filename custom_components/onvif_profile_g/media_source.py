@@ -15,7 +15,7 @@ from homeassistant.components.media_source.models import (
     MediaSourceItem,
     PlayMedia,
 )
-from homeassistant.components.stream import DynamicStreamSettings, create_stream
+from homeassistant.components.stream import create_stream
 from homeassistant.core import HomeAssistant
 
 from .const import CONF_NAME, DEFAULT_NAME, DOMAIN
@@ -213,13 +213,29 @@ class OnvifProfileGMediaSource(MediaSource):
 
         # Convert RTSP to HLS using Home Assistant's built-in stream component
         try:
-            stream = create_stream(
-                self.hass,
-                auth_uri,
-                options={"rtsp_transport": "tcp"},
-                dynamic_stream_settings=DynamicStreamSettings(),
-                stream_label=f"ONVIF Replay {recording_token}",
-            )
+            dyn_settings = None
+            for mod_name in (
+                "homeassistant.components.stream",
+                "homeassistant.components.stream.const",
+                "homeassistant.components.stream.core",
+            ):
+                try:
+                    mod = __import__(mod_name, fromlist=["DynamicStreamSettings"])
+                    cls = getattr(mod, "DynamicStreamSettings", None)
+                    if cls is not None:
+                        dyn_settings = cls()
+                        break
+                except ImportError:
+                    continue
+
+            kwargs: dict = {
+                "options": {"rtsp_transport": "tcp"},
+                "stream_label": f"ONVIF Replay {recording_token}",
+            }
+            if dyn_settings is not None:
+                kwargs["dynamic_stream_settings"] = dyn_settings
+
+            stream = create_stream(self.hass, auth_uri, **kwargs)
             stream.add_provider("hls")
             await stream.start()
             hls_url = stream.endpoint_url("hls")
