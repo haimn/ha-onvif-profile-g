@@ -54,13 +54,17 @@ class OnvifProfileGCoordinator(DataUpdateCoordinator[OnvifProfileGData]):
     async def _async_update_data(self) -> OnvifProfileGData:
         try:
             summary = await self.client.get_recording_summary()
-            # Prefer FindRecordings results because they include actual earliest/latest timestamps
-            found = await self.client.find_recordings(max_matches=200)
-            if found:
-                recordings = found
-            else:
-                recordings = await self.client.get_recordings()
-            return OnvifProfileGData(summary=summary, recordings=recordings)
+            raw_recordings = await self.client.get_recordings()
+            enriched: list[RecordingInfo] = []
+            for rec in raw_recordings:
+                try:
+                    info = await self.client.get_recording_information(rec.token)
+                    if info.earliest_recording and info.latest_recording:
+                        enriched.append(info)
+                except OnvifError:
+                    if rec.earliest_recording and rec.latest_recording:
+                        enriched.append(rec)
+            return OnvifProfileGData(summary=summary, recordings=enriched)
         except OnvifAuthError as err:
             # Raise ConfigEntryAuthFailed so HA pauses polling instead of retrying and locking the NVR
             raise ConfigEntryAuthFailed(str(err)) from err

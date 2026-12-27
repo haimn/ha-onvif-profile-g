@@ -61,6 +61,19 @@ class RecordingInfo:
     tracks: list[RecordingTrack] = field(default_factory=list)
 
 
+@dataclass
+class RecordingSegment:
+    """Actual recorded clip interval discovered via ONVIF FindEvents."""
+
+    recording_token: str
+    start_utc: datetime.datetime
+    end_utc: datetime.datetime
+
+    @property
+    def duration_seconds(self) -> int:
+        return max(1, int((self.end_utc - self.start_utc).total_seconds()))
+
+
 def _build_wsse_header(username: str, password: str) -> str:
     """Build ONVIF WS-Security UsernameToken PasswordDigest SOAP header."""
     nonce_raw = secrets.token_bytes(16)
@@ -421,3 +434,124 @@ class OnvifProfileGClient:
             if el.tag.endswith("}Uri") and el.text:
                 return el.text
         raise OnvifError(f"No Replay URI returned for token {recording_token}")
+
+    async def get_recording_information(self, recording_token: str) -> RecordingInfo:
+        """Call search.GetRecordingInformation for a specific RecordingToken."""
+        services = await self.ensure_profile_g()
+        body = (
+            f'<GetRecordingInformation xmlns="{NS_SEARCH}">'
+            f"<RecordingToken>{recording_token}</RecordingToken>"
+            "</GetRecordingInformation>"
+        )
+        root = await self._soap_request(services[NS_SEARCH], body)
+        rec = RecordingInfo(token=recording_token, name=recording_token)
+        for el in root.iter():
+            tag = el.tag.split("}")[-1]
+            if tag == "EarliestRecording" and el.text:
+                rec.earliest_recording = el.text
+            elif tag == "LatestRecording" and el.text:
+                rec.latest_recording = el.text
+            elif tag == "Name" and el.text and rec.name == recording_token:
+                rec.name = el.text
+            elif tag == "SourceId" and el.text:
+                rec.source_id = el.text
+        return rec
+
+    async def find_recording_segments(
+        self,
+        recording_token: str,
+        start_utc: datetime.datetime,
+        end_utc: datetime.datetime,
+        max_matches: int = 200,
+    ) -> list[RecordingSegment]:
+        """Use ONVIF FindEvents + GetEventSearchResults to list actual recorded clips."""
+        services = await self.ensure_profile_g()
+        search_url = services[NS_SEARCH]
+
+        start_iso = start_utc.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        end_iso = end_utc.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        find_body = (
+            f'<FindEvents xmlns="{NS_SEARCH}">'
+            f"<StartPoint>{start_iso}</StartPoint>"
+            f"<EndPoint>{end_iso}</EndPoint>"
+            "<Scope>"
+            f'<IncludedRecordings xmlns="http://www.onvif.org/ver10/schema">{recording_token}</IncludedRecordings>'
+            "</Scope>"
+            "<IncludeStartState>true</IncludeStartState>"
+            f"<MaxMatches>{max_matches}</MaxMatches>"
+            "<KeepAliveTime>PT60S</KeepAliveTime>"
+            "</FindEvents>"
+        )
+        find_root = await self._soap_request(search_url, find_body)
+        search_token = next(
+            (el.text for el in find_root.iter() if el.tag.endswith("}SearchToken") and el.text),
+            None,
+        )
+        if not search_token:
+            return []
+
+        state_events: list[tuple[datetime.datetime, bool]] = []
+        for _ in range(10):
+            res_body = (
+                f'<GetEventSearchResults xmlns="{NS_SEARCH}">'
+                f"<SearchToken>{search_token}</SearchToken>"
+                "<MinResults>1</MinResults>"
+                f"<MaxResults>{max_matches}</MaxResults>"
+                "<WaitTime>PT5S</WaitTime>"
+                "</GetEventSearchResults>"
+            )
+            res_root = await self._soap_request(search_url, res_body)
+            search_state = next(
+                (el.text for el in res_root.iter() if el.tag.endswith("}SearchState")),
+                "Completed",
+            )
+            for res in res_root.iter():
+                if not res.tag.endswith("}Result"):
+                    continue
+                t_str = next((c.text for c in res if c.tag.endswith("}Time") and c.text), None)
+                topic = next((el.text for el in res.iter() if el.tag.endswith("}Topic") and el.text), "")
+                if not t_str or "Recording/State" not in topic:
+                    continue
+                is_rec = None
+                for si in res.iter():
+                    if si.tag.endswith("}SimpleItem") and si.attrib.get("Name") == "IsRecording":
+                        is_rec = si.attrib.get("Value", "").lower() == "true"
+                        break
+                if is_rec is not None:
+                    try:
+                        dt = datetime.datetime.fromisoformat(t_str.replace("Z", "+00:00"))
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=datetime.timezone.utc)
+                        state_events.append((dt, is_rec))
+                    except ValueError:
+                        continue
+            if search_state == "Completed":
+                break
+
+        # Pair IsRecording=True -> IsRecording=False transitions into clips
+        state_events.sort(key=lambda item: item[0])
+        segments: list[RecordingSegment] = []
+        cur_start: datetime.datetime | None = None
+        for dt, is_rec in state_events:
+            if is_rec and cur_start is None:
+                cur_start = dt
+            elif not is_rec and cur_start is not None:
+                if dt > cur_start:
+                    segments.append(
+                        RecordingSegment(
+                            recording_token=recording_token,
+                            start_utc=cur_start,
+                            end_utc=dt,
+                        )
+                    )
+                cur_start = None
+        if cur_start is not None and end_utc > cur_start:
+            segments.append(
+                RecordingSegment(
+                    recording_token=recording_token,
+                    start_utc=cur_start,
+                    end_utc=end_utc,
+                )
+            )
+        return segments

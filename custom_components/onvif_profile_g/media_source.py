@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import logging
 import re
+from types import SimpleNamespace
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from homeassistant.components.media_player import MediaClass, MediaType
@@ -17,6 +18,7 @@ from homeassistant.components.media_source.models import (
 )
 from homeassistant.components.stream import create_stream
 from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
 
 from .const import CONF_NAME, DEFAULT_NAME, DOMAIN
 from .coordinator import OnvifProfileGCoordinator
@@ -24,7 +26,8 @@ from .onvif_client import OnvifError, RecordingInfo
 
 _LOGGER = logging.getLogger(__name__)
 
-SLOT_DURATION_SECONDS = 3600  # 1-hour segments within actual recorded intervals
+MAX_TIMELINE_DAYS = 30
+SLOT_DURATION_SECONDS = 3600
 
 
 async def async_get_media_source(hass: HomeAssistant) -> OnvifProfileGMediaSource:
@@ -49,97 +52,16 @@ def _camera_display_name(rec: RecordingInfo) -> str:
 
 
 def _parse_iso_datetime(value: str | None) -> datetime | None:
-    """Parse an ISO-8601 timestamp string into an aware datetime."""
+    """Parse an ISO-8601 timestamp string into an aware UTC datetime."""
     if not value:
         return None
     try:
-        cleaned = value.replace("Z", "+00:00")
-        dt = datetime.fromisoformat(cleaned)
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt
     except ValueError:
         return None
-
-
-def _recording_intervals(rec: RecordingInfo) -> list[tuple[datetime, datetime]]:
-    """Extract actual recorded (start, end) intervals reported by the NVR for a camera."""
-    intervals: list[tuple[datetime, datetime]] = []
-
-    # Prefer Video track intervals if present
-    for track in rec.tracks:
-        if track.track_type.lower() == "video" and track.data_from and track.data_to:
-            start = _parse_iso_datetime(track.data_from)
-            end = _parse_iso_datetime(track.data_to)
-            if start and end and end >= start:
-                intervals.append((start, end))
-
-    # Fall back to RecordingInformation earliest/latest if no video track intervals
-    if not intervals and rec.earliest_recording and rec.latest_recording:
-        start = _parse_iso_datetime(rec.earliest_recording)
-        end = _parse_iso_datetime(rec.latest_recording)
-        if start and end and end >= start:
-            intervals.append((start, end))
-
-    return intervals
-
-
-def _recorded_dates(intervals: list[tuple[datetime, datetime]]) -> list[str]:
-    """Return sorted (newest first) YYYY-MM-DD dates that have actual recordings."""
-    dates: set[str] = set()
-    for start, end in intervals:
-        cur = start.date()
-        end_d = end.date()
-        while cur <= end_d:
-            dates.add(cur.isoformat())
-            cur += timedelta(days=1)
-    return sorted(dates, reverse=True)
-
-
-def _recorded_slots_for_date(
-    intervals: list[tuple[datetime, datetime]], day_str: str
-) -> list[tuple[str, int, str]]:
-    """Return (start_time_HH:MM:SS, duration_sec, label) only for times within recorded intervals."""
-    target_date = datetime.fromisoformat(day_str).date()
-    day_start = datetime(
-        target_date.year, target_date.month, target_date.day, 0, 0, 0, tzinfo=timezone.utc
-    )
-    day_end = day_start + timedelta(days=1)
-
-    slots: list[tuple[str, int, str]] = []
-    for start, end in intervals:
-        seg_start = max(start, day_start)
-        seg_end = min(end, day_end)
-        if seg_end < seg_start:
-            continue
-
-        # If the NVR reports a single-point or short segment (< 1h), expose it directly
-        if (seg_end - seg_start).total_seconds() <= SLOT_DURATION_SECONDS:
-            dur = max(1, int((seg_end - seg_start).total_seconds()))
-            t_str = seg_start.strftime("%H:%M:%S")
-            end_str = seg_end.strftime("%H:%M:%S")
-            slots.append((t_str, dur, f"{day_str}  {t_str} – {end_str}"))
-            continue
-
-        # Otherwise slice only the actual recorded interval into 1-hour chunks
-        cur = seg_start.replace(minute=0, second=0, microsecond=0)
-        while cur < seg_end:
-            chunk_start = max(cur, seg_start)
-            chunk_end = min(cur + timedelta(seconds=SLOT_DURATION_SECONDS), seg_end)
-            dur = max(1, int((chunk_end - chunk_start).total_seconds()))
-            t_str = chunk_start.strftime("%H:%M:%S")
-            end_str = chunk_end.strftime("%H:%M:%S")
-            slots.append((t_str, dur, f"{day_str}  {t_str} – {end_str}"))
-            cur += timedelta(seconds=SLOT_DURATION_SECONDS)
-
-    # Newest first, deduplicated
-    seen: set[str] = set()
-    unique: list[tuple[str, int, str]] = []
-    for item in reversed(slots):
-        if item[0] not in seen:
-            seen.add(item[0])
-            unique.append(item)
-    return unique
 
 
 def _apply_replay_timestamp(
@@ -169,8 +91,8 @@ def _inject_rtsp_credentials(uri: str, username: str, password: str) -> str:
 class OnvifProfileGMediaSource(MediaSource):
     """Provide ONVIF Profile G NVR recordings as a Home Assistant Media Source.
 
-    Only displays cameras, dates, and time segments that actually have recordings
-    reported by the NVR.
+    Folder hierarchy:
+      Root -> NVR -> Camera (with recordings) -> Date -> Actual recorded clips (via FindEvents)
     """
 
     name: str = "ONVIF Profile G"
@@ -180,7 +102,7 @@ class OnvifProfileGMediaSource(MediaSource):
         self.hass = hass
 
     async def async_resolve_media(self, item: MediaSourceItem) -> PlayMedia:
-        """Resolve a recorded slot identifier to a browser-playable HLS stream."""
+        """Resolve a recorded clip identifier to a browser-playable HLS stream."""
         if not item.identifier:
             raise Unresolvable("Empty ONVIF Profile G media identifier")
 
@@ -230,7 +152,6 @@ class OnvifProfileGMediaSource(MediaSource):
                     continue
 
             if dyn_settings is None:
-                from types import SimpleNamespace
                 dyn_settings = SimpleNamespace(preload_stream=False, orientation=1)
 
             stream = create_stream(
@@ -249,7 +170,7 @@ class OnvifProfileGMediaSource(MediaSource):
             raise Unresolvable(f"Failed to start playback stream: {err}") from err
 
     async def async_browse_media(self, item: MediaSourceItem) -> BrowseMediaSource:
-        """Browse configured NVRs -> Cameras (with recordings) -> Dates -> Recorded Segments."""
+        """Browse NVRs -> Cameras (with recordings) -> Dates -> Actual Recorded Clips."""
         coordinators: dict[str, OnvifProfileGCoordinator] = self.hass.data.get(
             DOMAIN, {}
         )
@@ -286,12 +207,14 @@ class OnvifProfileGMediaSource(MediaSource):
             raise Unresolvable(f"Unknown ONVIF Profile G device: {entry_id}")
 
         device_name = coordinator.config_entry.data.get(CONF_NAME, DEFAULT_NAME)
-        all_recordings = sorted(
-            coordinator.data.recordings if coordinator.data else [],
+        recordings = sorted(
+            [
+                r
+                for r in (coordinator.data.recordings if coordinator.data else [])
+                if r.earliest_recording and r.latest_recording
+            ],
             key=_natural_sort_key,
         )
-        # Filter out cameras that have no actual recorded intervals
-        recordings_with_data = [r for r in all_recordings if _recording_intervals(r)]
 
         # Level 1: NVR -> list only Camera folders that actually have recordings
         if len(parts) == 1:
@@ -305,7 +228,7 @@ class OnvifProfileGMediaSource(MediaSource):
                     can_play=False,
                     can_expand=True,
                 )
-                for rec in recordings_with_data
+                for rec in recordings
             ]
             return BrowseMediaSource(
                 domain=DOMAIN,
@@ -319,28 +242,49 @@ class OnvifProfileGMediaSource(MediaSource):
             )
 
         recording_token = parts[1]
-        rec_obj = next((r for r in recordings_with_data if r.token == recording_token), None)
+        rec_obj = next((r for r in recordings if r.token == recording_token), None)
         if not rec_obj:
             raise Unresolvable(f"No recordings found for {recording_token}")
 
         cam_title = _camera_display_name(rec_obj)
-        intervals = _recording_intervals(rec_obj)
 
-        # Level 2: Camera -> list only Dates that have actual recordings
+        # Level 2: Camera -> list Dates within the camera's actual earliest..latest range
         if len(parts) == 2:
-            dates = _recorded_dates(intervals)
-            children = [
-                BrowseMediaSource(
+            start_dt = _parse_iso_datetime(rec_obj.earliest_recording)
+            end_dt = _parse_iso_datetime(rec_obj.latest_recording)
+            if not start_dt or not end_dt:
+                return BrowseMediaSource(
                     domain=DOMAIN,
-                    identifier=f"{entry_id}/{recording_token}/{day_str}",
+                    identifier=f"{entry_id}/{recording_token}",
                     media_class=MediaClass.DIRECTORY,
                     media_content_type=MediaType.VIDEO,
-                    title=day_str,
+                    title=cam_title,
                     can_play=False,
                     can_expand=True,
+                    children=[],
                 )
-                for day_str in dates
-            ]
+
+            end_local = dt_util.as_local(end_dt).date()
+            start_local = dt_util.as_local(start_dt).date()
+            earliest = max(start_local, end_local - timedelta(days=MAX_TIMELINE_DAYS - 1))
+
+            days: list[BrowseMediaSource] = []
+            cur = end_local
+            while cur >= earliest:
+                day_str = cur.isoformat()
+                days.append(
+                    BrowseMediaSource(
+                        domain=DOMAIN,
+                        identifier=f"{entry_id}/{recording_token}/{day_str}",
+                        media_class=MediaClass.DIRECTORY,
+                        media_content_type=MediaType.VIDEO,
+                        title=day_str,
+                        can_play=False,
+                        can_expand=True,
+                    )
+                )
+                cur -= timedelta(days=1)
+
             return BrowseMediaSource(
                 domain=DOMAIN,
                 identifier=f"{entry_id}/{recording_token}",
@@ -349,24 +293,48 @@ class OnvifProfileGMediaSource(MediaSource):
                 title=cam_title,
                 can_play=False,
                 can_expand=True,
-                children=children,
+                children=days,
             )
 
-        # Level 3: Camera -> Date -> list only actual recorded segments for that date
+        # Level 3: Camera -> Date -> query ONVIF FindEvents for actual recorded clips on that local date
         day_str = parts[2]
-        slots = _recorded_slots_for_date(intervals, day_str)
-        children = [
-            BrowseMediaSource(
-                domain=DOMAIN,
-                identifier=f"{entry_id}/{recording_token}/{day_str}/{start_t}/{dur}",
-                media_class=MediaClass.VIDEO,
-                media_content_type="application/x-mpegURL",
-                title=label,
-                can_play=True,
-                can_expand=False,
+        local_tz = dt_util.get_default_time_zone()
+        day_date = datetime.fromisoformat(day_str).date()
+        day_start_local = datetime(
+            day_date.year, day_date.month, day_date.day, 0, 0, 0, tzinfo=local_tz
+        )
+        day_end_local = day_start_local + timedelta(days=1)
+
+        try:
+            segments = await coordinator.client.find_recording_segments(
+                recording_token,
+                day_start_local.astimezone(timezone.utc),
+                day_end_local.astimezone(timezone.utc),
             )
-            for start_t, dur, label in slots
-        ]
+        except OnvifError as err:
+            _LOGGER.warning("FindEvents failed for %s on %s: %s", recording_token, day_str, err)
+            segments = []
+
+        # Display newest clips first, using NVR's local time (which RTSP replay expects)
+        children: list[BrowseMediaSource] = []
+        for seg in reversed(segments):
+            s_local = dt_util.as_local(seg.start_utc)
+            e_local = dt_util.as_local(seg.end_utc)
+            d_str = s_local.strftime("%Y-%m-%d")
+            t_str = s_local.strftime("%H:%M:%S")
+            end_t_str = e_local.strftime("%H:%M:%S")
+            dur = seg.duration_seconds
+            children.append(
+                BrowseMediaSource(
+                    domain=DOMAIN,
+                    identifier=f"{entry_id}/{recording_token}/{d_str}/{t_str}/{dur}",
+                    media_class=MediaClass.VIDEO,
+                    media_content_type="application/x-mpegURL",
+                    title=f"{t_str} – {end_t_str} ({dur}s)",
+                    can_play=True,
+                    can_expand=False,
+                )
+            )
 
         return BrowseMediaSource(
             domain=DOMAIN,
