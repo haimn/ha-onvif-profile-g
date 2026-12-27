@@ -3,11 +3,11 @@
   "name": "ONVIF Profile G",
   "codeowners": ["@haimn"],
   "config_flow": true,
-  "dependencies": ["media_source"],
+  "dependencies": ["media_source", "stream"],
   "documentation": "https://github.com/haimn/ha-onvif-profile-g",
   "integration_type": "hub",
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/haimn/ha-onvif-profile-g/issues",
   "requirements": ["aiohttp>=3.9.0"],
-  "version": "0.1.0"
+  "version": "0.2.0"
 }
