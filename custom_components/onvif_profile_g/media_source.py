@@ -215,6 +215,7 @@ class OnvifProfileGMediaSource(MediaSource):
         try:
             dyn_settings = None
             for mod_name in (
+                "homeassistant.components.camera",
                 "homeassistant.components.stream",
                 "homeassistant.components.stream.const",
                 "homeassistant.components.stream.core",
@@ -228,14 +229,17 @@ class OnvifProfileGMediaSource(MediaSource):
                 except ImportError:
                     continue
 
-            kwargs: dict = {
-                "options": {"rtsp_transport": "tcp"},
-                "stream_label": f"ONVIF Replay {recording_token}",
-            }
-            if dyn_settings is not None:
-                kwargs["dynamic_stream_settings"] = dyn_settings
+            if dyn_settings is None:
+                from types import SimpleNamespace
+                dyn_settings = SimpleNamespace(preload_stream=False, orientation=1)
 
-            stream = create_stream(self.hass, auth_uri, **kwargs)
+            stream = create_stream(
+                self.hass,
+                auth_uri,
+                options={"rtsp_transport": "tcp"},
+                dynamic_stream_settings=dyn_settings,
+                stream_label=f"ONVIF Replay {recording_token}",
+            )
             stream.add_provider("hls")
             await stream.start()
             hls_url = stream.endpoint_url("hls")
