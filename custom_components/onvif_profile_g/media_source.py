@@ -8,6 +8,7 @@ import re
 from types import SimpleNamespace
 from urllib.parse import quote, urlsplit, urlunsplit
 
+from homeassistant.components.http.auth import async_sign_path
 from homeassistant.components.media_player import MediaClass, MediaType
 from homeassistant.components.media_source.error import Unresolvable
 from homeassistant.components.media_source.models import (
@@ -16,7 +17,6 @@ from homeassistant.components.media_source.models import (
     MediaSourceItem,
     PlayMedia,
 )
-from homeassistant.components.stream import create_stream
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
@@ -102,72 +102,27 @@ class OnvifProfileGMediaSource(MediaSource):
         self.hass = hass
 
     async def async_resolve_media(self, item: MediaSourceItem) -> PlayMedia:
-        """Resolve a recorded clip identifier to a browser-playable HLS stream."""
+        """Resolve a recorded clip identifier to a signed H.264 fragmented MP4 stream URL."""
         if not item.identifier:
             raise Unresolvable("Empty ONVIF Profile G media identifier")
 
         parts = item.identifier.split("/")
-        if len(parts) < 2:
+        if len(parts) < 5:
             raise Unresolvable(f"Invalid ONVIF Profile G media identifier: {item.identifier}")
 
-        entry_id = parts[0]
-        recording_token = parts[1]
-        target_date = parts[2] if len(parts) >= 3 else None
-        target_time = parts[3] if len(parts) >= 4 else None
-        duration = int(parts[4]) if len(parts) >= 5 and parts[4].isdigit() else SLOT_DURATION_SECONDS
-
+        entry_id, recording_token, target_date, target_time, duration = parts[:5]
         coordinators: dict[str, OnvifProfileGCoordinator] = self.hass.data.get(
             DOMAIN, {}
         )
-        coordinator = coordinators.get(entry_id)
-        if not coordinator:
+        if entry_id not in coordinators:
             raise Unresolvable(f"Unknown ONVIF Profile G device: {entry_id}")
 
-        try:
-            uri = await coordinator.client.get_replay_uri(recording_token)
-        except OnvifError as err:
-            raise Unresolvable(f"Failed to get replay URI: {err}") from err
-
-        uri = _apply_replay_timestamp(uri, target_date, target_time, duration)
-        auth_uri = _inject_rtsp_credentials(
-            uri, coordinator.client.username, coordinator.client.password
+        path = (
+            f"/api/onvif_profile_g/play/"
+            f"{entry_id}/{recording_token}/{target_date}/{target_time}/{duration}.mp4"
         )
-
-        # Convert RTSP to HLS using Home Assistant's built-in stream component
-        try:
-            dyn_settings = None
-            for mod_name in (
-                "homeassistant.components.camera",
-                "homeassistant.components.stream",
-                "homeassistant.components.stream.const",
-                "homeassistant.components.stream.core",
-            ):
-                try:
-                    mod = __import__(mod_name, fromlist=["DynamicStreamSettings"])
-                    cls = getattr(mod, "DynamicStreamSettings", None)
-                    if cls is not None:
-                        dyn_settings = cls()
-                        break
-                except ImportError:
-                    continue
-
-            if dyn_settings is None:
-                dyn_settings = SimpleNamespace(preload_stream=False, orientation=1)
-
-            stream = create_stream(
-                self.hass,
-                auth_uri,
-                options={"rtsp_transport": "tcp"},
-                dynamic_stream_settings=dyn_settings,
-                stream_label=f"ONVIF Replay {recording_token}",
-            )
-            stream.add_provider("hls")
-            await stream.start()
-            hls_url = stream.endpoint_url("hls")
-            return PlayMedia(hls_url, "application/x-mpegURL")
-        except Exception as err:
-            _LOGGER.error("Failed to start HLS stream for %s: %s", recording_token, err)
-            raise Unresolvable(f"Failed to start playback stream: {err}") from err
+        signed_url = async_sign_path(self.hass, path, timedelta(minutes=30))
+        return PlayMedia(signed_url, "video/mp4")
 
     async def async_browse_media(self, item: MediaSourceItem) -> BrowseMediaSource:
         """Browse NVRs -> Cameras (with recordings) -> Dates -> Actual Recorded Clips."""
@@ -329,7 +284,7 @@ class OnvifProfileGMediaSource(MediaSource):
                     domain=DOMAIN,
                     identifier=f"{entry_id}/{recording_token}/{d_str}/{t_str}/{dur}",
                     media_class=MediaClass.VIDEO,
-                    media_content_type="application/x-mpegURL",
+                    media_content_type="video/mp4",
                     title=f"{t_str} – {end_t_str} ({dur}s)",
                     can_play=True,
                     can_expand=False,

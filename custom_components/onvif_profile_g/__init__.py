@@ -15,6 +15,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import CONF_HOST, CONF_PASSWORD, CONF_PORT, CONF_USERNAME, DEFAULT_PORT, DOMAIN
 from .coordinator import OnvifProfileGCoordinator
+from .http_view import OnvifReplayStreamView
 from .onvif_client import OnvifError, OnvifProfileGClient
 
 _LOGGER = logging.getLogger(__name__)
@@ -73,6 +74,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     _async_register_services(hass)
+    if not hass.data.get(f"{DOMAIN}_view_registered"):
+        hass.http.register_view(OnvifReplayStreamView(hass))
+        hass.data[f"{DOMAIN}_view_registered"] = True
     return True
 
 
